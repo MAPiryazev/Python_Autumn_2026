@@ -10,6 +10,9 @@ from lab1_backend.comparison import (
 )
 from lab1_backend.domain import Assignment, Submission
 from lab1_backend.intake import SubmissionPayload, submission_from_payload
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def make_submission(
@@ -213,8 +216,8 @@ def test_ngram_index_reports_index_metadata() -> None:
 
 
 def test_lab2_example_dataset_can_be_loaded() -> None:
-    assignment_source = JsonAssignmentSource("examples/lab2_assignments.json")
-    with JsonlSubmissionSource("examples/lab2_submissions.jsonl") as source:
+    assignment_source = JsonAssignmentSource(PROJECT_ROOT / "examples/lab2_assignments.json")
+    with JsonlSubmissionSource(PROJECT_ROOT / "examples/lab2_submissions.jsonl") as source:
         target = source.get("lab2-sub-001")
         assert target is not None
         assignment = assignment_source.get(target.assignment_id)

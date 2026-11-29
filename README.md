@@ -1,13 +1,14 @@
 # Python_Autumn_2026
 
-Backend-реализация лабораторных работ 1 и 2.
+Backend-реализация лабораторных работ 1–3.
 
 - ЛР 1: приём, валидация и расширяемые анализаторы студенческих работ.
 - ЛР 2: сервис сравнения сходства для backend-трека.
+- ЛР 3: ограниченный асинхронный исполнитель, FastAPI, PostgreSQL и сохранение истории.
 
 ## Что реализовано
 
-- Python-пакет `lab1_backend` в `src`-layout.
+- Python-пакеты `lab1_backend` и `lab3_backend` в `src`-layout.
 - Pydantic-модели входных данных отдельно от immutable domain-моделей.
 - In-memory репозиторий приёма работ с обработкой дублей и конфликтов.
 - In-memory и JSONL-источники студенческих работ.
@@ -30,6 +31,7 @@ Backend-реализация лабораторных работ 1 и 2.
   - доля uncertain-результатов;
   - benchmark wall time и peak memory на синтетическом нагрузочном корпусе.
 - Тесты для intake, анализаторов, сравнения, streaming, поведения индекса и метрик.
+- ЛР 3: API для сдач и отчётов, idempotency для запуска, ограничение конкурентных анализов, отмена и тайм-ауты.
 
 ## Структура проекта
 
@@ -58,9 +60,12 @@ examples/
 
 ## Требования
 
-- Python 3.11+
+- Python 3.10+ (см. `requires-python` в `pyproject.toml`).
+- PostgreSQL для запуска API ЛР 3; установленный локально сервис или существующий Docker Compose в окружении. Репозиторий не добавляет и не запускает Compose-файл.
 
 ## Установка
+
+Из корня проекта создайте окружение и установите пакет с dev-зависимостями. Установка включает FastAPI, SQLAlchemy asyncio, asyncpg, Alembic, Uvicorn, pytest, pytest-asyncio, httpx и aiosqlite:
 
 ```bash
 python3 -m venv .venv
@@ -68,11 +73,70 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -e ".[dev]"
 ```
 
+Для API PostgreSQL должен быть доступен до миграции и старта сервера. По умолчанию приложение ожидает `postgresql+asyncpg://postgres:postgres@localhost:5432/lab3`. Для локального PostgreSQL создайте базу `lab3` и настройте пользователя/пароль согласно URI. Если у вас уже есть Docker Compose с PostgreSQL, запустите его по инструкции этого окружения и используйте соответствующий URI; сам Compose здесь не поставляется.
+
+Можно переопределить URI подключения через `DATABASE_URL`, например:
+
+```bash
+export DATABASE_URL='postgresql+asyncpg://postgres:postgres@localhost:5432/lab3'
+```
+
 ## Запуск тестов
 
 ```bash
 .venv/bin/python -m pytest
 ```
+
+## Запуск Backend API ЛР 3
+
+Перед первым стартом настройте `DATABASE_URL` на доступную PostgreSQL-базу (по умолчанию URI указан выше) и примените миграции Alembic из корня проекта:
+
+```bash
+.venv/bin/alembic upgrade head
+```
+
+API использует `API_TOKENS` для Bearer-аутентификации. Формат — список через запятую `token:user` или `token:user:role`; роль по умолчанию `student`. Для разработки можно явно задать токен, например:
+
+```bash
+export API_TOKENS='dev-token:student-1:student'
+# Необязательная авторизация преподавателя: TEACHER_ASSIGNMENTS='teacher-1:lab-01'
+```
+
+Запуск из корня проекта:
+
+```bash
+.venv/bin/uvicorn lab3_backend.api:app --host 127.0.0.1 --port 8000
+```
+
+После запуска API доступен на `http://127.0.0.1:8000`; интерактивная схема — `/docs`. Пример последовательности запросов (токен должен совпадать с `API_TOKENS`, `student_id` — с пользователем токена):
+
+```bash
+curl http://127.0.0.1:8000/health
+
+curl -X POST http://127.0.0.1:8000/submissions \
+  -H 'Authorization: Bearer dev-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"submission_id":"submission-001","assignment_id":"lab-01","student_id":"student-1","submitted_at":"2026-11-29T10:00:00Z","text_answer":"Example","code":"print(1 + 1)","language":"python","ai_declaration":{"used":false}}'
+
+curl -X POST http://127.0.0.1:8000/submissions/submission-001/analysis \
+  -H 'Authorization: Bearer dev-token' \
+  -H 'Idempotency-Key: submission-001-basic-v1' \
+  -H 'Content-Type: application/json' \
+  -d '{"analyzer_id":"length"}'
+
+# Вставьте job_id из ответа предыдущего запроса.
+JOB_ID='замените-на-job-id'
+curl "http://127.0.0.1:8000/jobs/$JOB_ID" \
+  -H 'Authorization: Bearer dev-token'
+
+curl http://127.0.0.1:8000/submissions/submission-001/reports \
+  -H 'Authorization: Bearer dev-token'
+
+curl -X POST "http://127.0.0.1:8000/jobs/$JOB_ID/cancel" \
+  -H 'Authorization: Bearer dev-token'
+```
+
+`POST /submissions` создаёт сдачу, `POST .../analysis` возвращает job в состоянии выполнения/очереди; состояние и отчёты получаются отдельными GET-запросами. Для встроенных анализаторов `config` пока не влияет на результат, хотя его содержимое учитывается в idempotency key. Точные схемы ответов доступны в OpenAPI `/docs`. Значения токенов в примере предназначены только для локальной разработки; храните секреты вне репозитория.
 
 ## Запуск анализаторов ЛР 1
 
