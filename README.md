@@ -1,10 +1,13 @@
 # Python_Autumn_2026
 
-Backend-реализация лабораторных работ 1–3.
+Backend-реализация лабораторных работ 1–4. ЛР 4 добавляет восстановление, повторы, диагностику, решения преподавателя и Compose-релиз.
 
 - ЛР 1: приём, валидация и расширяемые анализаторы студенческих работ.
 - ЛР 2: сервис сравнения сходства для backend-трека.
 - ЛР 3: ограниченный асинхронный исполнитель, FastAPI, PostgreSQL и сохранение истории.
+- ЛР 4: восстановление заданий, безопасные повторы, диагностика, решения преподавателя и контейнерный релиз.
+
+**Статус ЛР 4:** backend-реализация выполнена. Протестированы сценарии надёжности, PostgreSQL и сквозной сценарий API в Docker Compose; результаты и ограничения приведены в `REPORT.md`.
 
 ## Что реализовано
 
@@ -35,6 +38,8 @@ Backend-реализация лабораторных работ 1–3.
 
 ## Структура проекта
 
+ЛР 4 продолжает тот же сервис ЛР 3, поэтому отдельного пакета `lab4_backend` нет: новые возможности добавлены в `src/lab3_backend/`, чтобы использовать существующие API, модель данных и анализаторы без дублирования. Название пакета сохранено для совместимости с прежними командами и импортами.
+
 ```text
 src/lab1_backend/
   analysis.py
@@ -45,7 +50,20 @@ src/lab1_backend/
   experiments.py
   intake.py
   protocols.py
+src/lab3_backend/                # общий backend ЛР 3 и ЛР 4
+  api.py                         # API, health checks и решения преподавателя
+  durable.py                     # ЛР 4: попытки, повторы и восстановление
+  models.py                      # модели заданий, отчётов и решений
+  service.py                     # операции приёма и сохранения
+  executor.py                    # исполнитель и контракты ЛР 3
+alembic/versions/
+  0001_lab3_persistence.py
+  0002_lab4_reliability.py       # миграция ЛР 4
 tests/
+  test_lab4_*.py                 # сценарии ЛР 4
+Dockerfile
+compose.yaml
+requirements-lock.txt
 examples/
   assignments.json
   submissions.jsonl
@@ -60,8 +78,9 @@ examples/
 
 ## Требования
 
-- Python 3.10+ (см. `requires-python` в `pyproject.toml`).
-- PostgreSQL для запуска API ЛР 3; установленный локально сервис или существующий Docker Compose в окружении. Репозиторий не добавляет и не запускает Compose-файл.
+- Python 3.11+; зафиксированное окружение и контейнер проверяются на Python 3.12.
+- PostgreSQL 16 для API; в репозитории есть `compose.yaml`.
+- Docker с Compose для контейнерного сценария.
 
 ## Установка
 
@@ -73,7 +92,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -e ".[dev]"
 ```
 
-Для API PostgreSQL должен быть доступен до миграции и старта сервера. По умолчанию приложение ожидает `postgresql+asyncpg://postgres:postgres@localhost:5432/lab3`. Для локального PostgreSQL создайте базу `lab3` и настройте пользователя/пароль согласно URI. Если у вас уже есть Docker Compose с PostgreSQL, запустите его по инструкции этого окружения и используйте соответствующий URI; сам Compose здесь не поставляется.
+Для API PostgreSQL должен быть доступен до миграции и старта сервера. По умолчанию приложение ожидает `postgresql+asyncpg://postgres:postgres@localhost:5432/lab3`. Для локального PostgreSQL создайте отдельную базу `lab3` и настройте пользователя/пароль согласно URI. Для готового Docker-сценария см. раздел ЛР 4 ниже.
 
 Можно переопределить URI подключения через `DATABASE_URL`, например:
 
@@ -136,7 +155,85 @@ curl -X POST "http://127.0.0.1:8000/jobs/$JOB_ID/cancel" \
   -H 'Authorization: Bearer dev-token'
 ```
 
-`POST /submissions` создаёт сдачу, `POST .../analysis` возвращает job в состоянии выполнения/очереди; состояние и отчёты получаются отдельными GET-запросами. Для встроенных анализаторов `config` пока не влияет на результат, хотя его содержимое учитывается в idempotency key. Точные схемы ответов доступны в OpenAPI `/docs`. Значения токенов в примере предназначены только для локальной разработки; храните секреты вне репозитория.
+`POST /submissions` создаёт сдачу, `POST .../analysis` возвращает job в состоянии выполнения/очереди; состояние и отчёты получаются отдельными GET-запросами. Для новых запросов непустой `config` отклоняется: встроенные анализаторы не умеют его применять. Точные схемы ответов доступны в OpenAPI `/docs`. Значения токенов в примере предназначены только для локальной разработки; храните секреты вне репозитория.
+
+## ЛР 4: запуск и демонстрация
+
+### Docker Compose
+
+Из корня проекта (не добавляйте `.env` в Git):
+
+```bash
+cp .env.example .env
+# Откройте .env и замените CHANGE_ME_* на свои значения.
+docker compose up --build -d
+docker compose ps
+curl -f http://127.0.0.1:8000/live
+curl -f http://127.0.0.1:8000/ready
+```
+
+Пароль PostgreSQL в примере должен состоять из URL-безопасных букв и цифр, без `@`, `:`, `/` и пробелов. `API_TOKENS` содержит записи `token:user:role`, разделённые запятыми; используйте свои непредсказуемые токены. Не размещайте реальные секреты в `.env.example`. Приложение при старте контейнера применяет миграции и только после их успеха запускает Uvicorn. Данные PostgreSQL хранятся в томе `postgres_data`. Обычный `docker compose down` не удаляет том; не используйте `down -v`, если данные нужно сохранить. При смене пароля после первого старта существующий том сохраняет прежние учётные данные PostgreSQL.
+
+Если нужен локальный Python вместо API-контейнера, создайте отдельную PostgreSQL-базу, задайте `DATABASE_URL`, `API_TOKENS`, `TEACHER_ASSIGNMENTS`, установите зависимости и выполните:
+
+```bash
+.venv/bin/python -m pip install -r requirements-lock.txt
+.venv/bin/alembic upgrade head
+.venv/bin/uvicorn lab3_backend.api:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+Для локального запуска без установки пакета используйте `PYTHONPATH=src`. В логах сервиса не должны быть код работы, токены или сообщения исключений. API по умолчанию не выдаёт доступ без настроенного `API_TOKENS`.
+
+### Сквозной сценарий
+
+Ниже `STUDENT_TOKEN` и `TEACHER_TOKEN` — ваши значения из `.env`, не сами строки `CHANGE_ME_*`; `TEACHER_ASSIGNMENTS` должен содержать `teacher-1:lab-01`. Команды используют только синтетический текст:
+
+```bash
+STUDENT_TOKEN='ваш_токен_студента'
+TEACHER_TOKEN='ваш_токен_преподавателя'
+curl -sS -X POST http://127.0.0.1:8000/submissions \
+  -H "Authorization: Bearer $STUDENT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"submission_id":"demo-001","assignment_id":"lab-01","student_id":"student-1","submitted_at":"2026-12-03T10:00:00Z","text_answer":"Пример решения","code":"print(1)","language":"python","ai_declaration":{"used":true,"details":"Консультация по структуре"}}'
+curl -sS -X POST http://127.0.0.1:8000/submissions/demo-001/analysis \
+  -H "Authorization: Bearer $STUDENT_TOKEN" -H 'Idempotency-Key: demo-001-template' \
+  -H 'Content-Type: application/json' -d '{"analyzer_id":"template"}'
+# Скопируйте job_id из ответа; повтор того же запроса вернёт тот же job_id.
+JOB_ID='сюда_job_id'
+curl -sS "http://127.0.0.1:8000/jobs/$JOB_ID" -H "Authorization: Bearer $STUDENT_TOKEN"
+curl -sS http://127.0.0.1:8000/submissions/demo-001/reports -H "Authorization: Bearer $TEACHER_TOKEN"
+# После succeeded скопируйте report_id, изучите feedback и evidence.
+REPORT_ID='сюда_report_id'
+curl -sS -X POST "http://127.0.0.1:8000/reports/$REPORT_ID/decisions" \
+  -H "Authorization: Bearer $TEACHER_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"outcome":"needs_clarification","rationale":"Поясните использование шаблона"}'
+curl -sS "http://127.0.0.1:8000/reports/$REPORT_ID/decisions" -H "Authorization: Bearer $STUDENT_TOKEN"
+curl -sS http://127.0.0.1:8000/summary -H "Authorization: Bearer $TEACHER_TOKEN"
+```
+
+`policy_violation` допускается только с непустым `rationale`; оценка анализатора не подставляет объяснение. Каждый POST добавляет отдельное решение; ответ студенту включает `outcome`, `rationale`, `teacher_id` и время. Чужому студенту или неназначенному преподавателю возвращается 404. Повтор POST решения без отдельного ключа создаёт ещё одну запись: безопасной дедупликации решений пока нет.
+
+### Схема данных и переходы
+
+- `submissions` хранит принятую работу и AI-декларацию; `analysis_jobs` — параметры, состояние, `correlation_id`, лимит, счётчик и время следующей попытки.
+- `analysis_attempts` хранит историю `(job_id, attempt_no)`, время, безопасный код ошибки и версию; завершённые попытки не переиспользуются. При миграции старой БД прошлые детали, которых раньше не сохраняли, не выдумываются.
+- `analysis_reports` содержит не более одного канонического отчёта на job (уникальность в БД). `teacher_decisions` отдельно хранит каждое решение человека и ссылку на отчёт.
+- `queued → running → succeeded`; после временного сбоя `running → queued` с backoff, при исчерпании — `failed` или `timed_out`; пользователь может перевести `queued/running → cancelled`. После рестарта незавершённый `running` становится `interrupted` в истории и снова `queued`, если бюджет не исчерпан. Очередь считывается из БД порциями, даже если сохранённых заданий больше локального лимита.
+- Начало попытки и её номер фиксируются транзакционно. Отчёт, завершение попытки и `succeeded` записываются одной транзакцией. Если подтверждение commit потеряно, сервис перечитывает БД. Повторное вычисление возможно, но второй канонический отчёт не создаётся.
+- Постоянные ошибки и неизвестные исключения не повторяются. Явная `TransientAnalysisError`, `ConnectionError` и timeout повторяются до `ANALYSIS_MAX_ATTEMPTS` (включая первую попытку); задержка `ANALYSIS_BACKOFF_SECONDS * 2^(attempt_no-1) * (1+jitter)`. При восстановлении после сбоя попытка считается потраченной. Идентификатор job используется как `correlation_id`. Сводка `/summary` ограничена заданиями преподавателя; `duration_ms` — сумма длительностей завершённых попыток, `retries` — сумма `max(attempt_no-1, 0)`.
+- `/live` (и прежний `/health`) проверяет живость процесса; `/ready` — готовность диспетчера и соединение/схему БД. 503 означает временную неготовность, 429 — переполнение лимита очереди. В JSON-журналы выводятся только фиксированные поля `correlation_id`, `job_id`, `attempt_no`, `status`, `duration_ms`, `error_code`, `analyzer_version`.
+
+### Проверки и воспроизводимость
+
+```bash
+.venv/bin/python -m pytest -q -p no:cacheprovider
+# PostgreSQL-тест выполняйте ТОЛЬКО на новой одноразовой тестовой базе:
+LAB4_TEST_DATABASE_URL='postgresql+asyncpg://USER:PASSWORD@127.0.0.1:PORT/EMPTY_TEST_DB' \
+  .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_lab4_postgres.py
+```
+
+PostgreSQL-тест применяет миграции и записывает синтетические данные; он не очищает базу. Без указанного URL тест явно пропускается. `.github/workflows/tests.yml` поднимает отдельную PostgreSQL в CI. Для независимой проверки другой человек запускает релиз по этому README в чистом окружении и записывает команды, версии, результат и дату в отчёт; это пока не заменяется утверждением автора.
+
+**Ограничения.** Только один экземпляр API и один процесс Uvicorn; внутренние asyncio-worker выполняются с ограниченной конкурентностью. Это учебная модель со статическими токенами, не production-аутентификация. Python не умеет принудительно остановить синхронный поток: тайм-аут и завершение могут ждать его возврата, повтор не пересекается с прежним потоком в живом процессе. Анализаторы должны быть без побочных эффектов либо сами обеспечивать идемпотентность внешних операций. Код студента не исполняется, изоляции для безопасного исполнения нет. Сходство/результат анализатора — сигнал для проверки, а не доказательство нарушения; решение принимает человек.
 
 ## Запуск анализаторов ЛР 1
 

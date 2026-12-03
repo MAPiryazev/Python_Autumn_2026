@@ -87,7 +87,8 @@ async def find_idempotent_job(session: AsyncSession, *, submission_id: str, anal
 async def create_job(session: AsyncSession, *, submission_id: str, analyzer_id: str,
                      owner_id: str, idempotency_key: str | None,
                      config: dict[str, Any] | None = None,
-                     job_id: str | None = None) -> tuple[AnalysisJob, bool]:
+                     job_id: str | None = None, correlation_id: str | None = None,
+                     max_attempts: int = 3) -> tuple[AnalysisJob, bool]:
     record = await session.get(SubmissionRecord, submission_id)
     if record is None:
         raise LookupError("submission not found")
@@ -104,7 +105,8 @@ async def create_job(session: AsyncSession, *, submission_id: str, analyzer_id: 
                       idempotency_key=idempotency_key, request_hash=request_hash,
                       config_hash=config_hash, submission_hash=submission_hash,
                       attempt_no=0, submission_id=submission_id, analyzer_id=analyzer_id,
-                      status="queued", created_at=now, updated_at=now)
+                      status="queued", created_at=now, updated_at=now,
+                      correlation_id=correlation_id or str(uuid.uuid4()), max_attempts=max_attempts)
     session.add(job)
     try:
         await session.commit()

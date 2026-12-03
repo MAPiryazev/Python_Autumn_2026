@@ -23,6 +23,7 @@ coverage.xml
 # Local environment/config files
 .env
 .env.*
+!.env.example
 
 # IDE/editor files
 .vscode/

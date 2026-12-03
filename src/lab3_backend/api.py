@@ -3,23 +3,26 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from lab1_backend.analysis import AIDeclarationAnalyzer, AnalysisService, JsonAssignmentSource, LengthAnalyzer, TemplateAnalyzer
 from lab1_backend.intake import SubmissionPayload
 from .database import SessionFactory, engine, get_session
-from .executor import AnalysisJobService, AnalysisJob as RuntimeJob, JobStatus, QueueFull
-from .repository import SQLAlchemyJobRepository
-from .models import AnalysisJob, AnalysisReportRecord, SubmissionRecord
+from .durable import DurableDispatcher
+from .executor import AnalysisJobService, JobStatus, QueueFull
+from .models import AnalysisAttemptRecord, AnalysisJob, AnalysisReportRecord, SubmissionRecord, TeacherDecisionRecord
 from .service import accept_submission, create_job, decode_submission, find_idempotent_job, set_job_status, store_report
 
 
@@ -37,12 +40,19 @@ class AnalysisRequest(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.executor = AnalysisJobService(_build_service(), repository=SQLAlchemyJobRepository(SessionFactory),
+    app.state.executor = DurableDispatcher(_build_service(), SessionFactory,
         max_workers=int(os.getenv("ANALYSIS_WORKERS", "3")),
         max_queue=int(os.getenv("ANALYSIS_QUEUE", "16")),
-        timeout_seconds=float(os.getenv("ANALYSIS_TIMEOUT_SECONDS", "30")))
+        timeout_seconds=float(os.getenv("ANALYSIS_TIMEOUT_SECONDS", "30")),
+        max_attempts=int(os.getenv("ANALYSIS_MAX_ATTEMPTS", "3")),
+        backoff_seconds=float(os.getenv("ANALYSIS_BACKOFF_SECONDS", "0.2")))
     app.state.tasks = set()
-    await recover_stale_jobs(app.state.executor)
+    job_logger = logging.getLogger("lab3_backend.jobs")
+    job_logger.setLevel(logging.INFO)
+    if not job_logger.handlers:
+        job_logger.addHandler(logging.StreamHandler())
+    job_logger.propagate = False
+    await app.state.executor.start()
     yield
     await app.state.executor.shutdown(cancel_pending=False)
     tasks = tuple(app.state.tasks)
@@ -51,12 +61,22 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
 
 
-app = FastAPI(title="Lab 3 Analysis API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Analysis API", version="1.0.0", lifespan=lifespan)
+
+
+@app.exception_handler(SQLAlchemyError)
+async def database_error(_request: Request, _error: SQLAlchemyError) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": "database unavailable"})
+
+
+@app.exception_handler(OSError)
+async def connection_error(_request: Request, _error: OSError) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": "dependency unavailable"})
 
 
 def _tokens() -> dict[str, tuple[str, str]]:
     result: dict[str, tuple[str, str]] = {}
-    for entry in os.getenv("API_TOKENS", "dev-token:student:student").split(","):
+    for entry in os.getenv("API_TOKENS", "").split(","):
         parts = entry.strip().split(":")
         if len(parts) == 2 and all(parts):
             result[parts[0]] = (parts[1], "student")
@@ -98,6 +118,8 @@ async def recover_stale_jobs(executor: AnalysisJobService | None = None,
                              *, stale_after_seconds: int | None = None) -> int:
     """Fail interrupted running work and reschedule every durable queued job."""
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=stale_after_seconds or 0)
+    if isinstance(executor, DurableDispatcher):
+        return await executor.recover()
     async with SessionFactory() as session:
         rows = await session.execute(select(AnalysisJob).where(
             AnalysisJob.status == "running", AnalysisJob.updated_at < cutoff))
@@ -118,8 +140,25 @@ async def recover_stale_jobs(executor: AnalysisJobService | None = None,
 
 
 @app.get("/health")
+@app.get("/live")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/ready")
+async def readiness() -> dict[str, str]:
+    executor = getattr(app.state, "executor", None)
+    if (executor is None or not getattr(executor, "ready", False)
+            or (getattr(executor, "_loop_task", None) is not None and executor._loop_task.done())):
+        raise HTTPException(status_code=503, detail="service not ready")
+    try:
+        async with SessionFactory() as session:
+            await session.execute(text("SELECT 1"))
+            # Detect a database that is alive but has not been migrated.
+            await session.execute(select(AnalysisAttemptRecord.attempt_id).limit(1))
+    except (SQLAlchemyError, OSError) as error:
+        raise HTTPException(status_code=503, detail="service not ready") from error
+    return {"status": "ready"}
 
 
 @app.post("/submissions", status_code=201)
@@ -173,6 +212,9 @@ async def _run_job(job_id: str, app_: FastAPI) -> None:
 
 
 def _schedule(job_id: str) -> None:
+    if isinstance(getattr(app.state, "executor", None), DurableDispatcher):
+        app.state.executor.notify()
+        return
     tasks = getattr(app.state, "tasks", set())
     if any(not task.done() and getattr(task, "job_id", None) == job_id for task in tasks):
         return
@@ -200,6 +242,8 @@ async def submit_analysis(submission_id: str, body: AnalysisRequest,
         raise HTTPException(status_code=409, detail=str(error)) from error
     if existing is not None:
         return {"job_id": existing.job_id, "status": existing.status, "created": False}
+    if body.config:
+        raise HTTPException(status_code=422, detail="analyzer configuration is not supported")
     job_id = str(uuid.uuid4())
     try:
         await app.state.executor.reserve(job_id)
@@ -211,14 +255,19 @@ async def submit_analysis(submission_id: str, body: AnalysisRequest,
     try:
         job, created = await create_job(session, submission_id=submission_id,
             analyzer_id=body.analyzer_id, owner_id=user, idempotency_key=idempotency_key,
-            config=body.config, job_id=job_id)
+            config=body.config, job_id=job_id, correlation_id=job_id,
+            max_attempts=getattr(app.state.executor, "max_attempts", 3))
     except ValueError as error:
         await app.state.executor.release_reservation(job_id)
         raise HTTPException(status_code=409, detail=str(error)) from error
     except BaseException:
         await app.state.executor.release_reservation(job_id)
         raise
-    if created:
+    if isinstance(app.state.executor, DurableDispatcher):
+        await app.state.executor.release_reservation(job_id)
+        if created:
+            _schedule(job.job_id)
+    elif created:
         _schedule(job.job_id)
     else:
         await app.state.executor.release_reservation(job_id)
@@ -237,6 +286,7 @@ async def get_job(job_id: str, identity: tuple[str, str] = Depends(current_user)
         _schedule(job_id)
     return {"job_id": job.job_id, "submission_id": job.submission_id,
         "analyzer_id": job.analyzer_id, "status": job.status, "error": job.error,
+        "report_id": report.report_id if report else None,
         "report": report.report_json if report else None}
 
 
@@ -251,7 +301,7 @@ async def get_reports(submission_id: str, identity: tuple[str, str] = Depends(cu
                                  AnalysisJob.status == "succeeded")
         .order_by(AnalysisJob.created_at))
     return {"submission_id": submission_id,
-            "reports": [{"job_id": job.job_id, **report.report_json} for report, job in rows.all()]}
+            "reports": [{"job_id": job.job_id, "report_id": report.report_id, **report.report_json} for report, job in rows.all()]}
 
 
 @app.post("/jobs/{job_id}/cancel", status_code=202)
@@ -263,8 +313,84 @@ async def cancel_job(job_id: str, identity: tuple[str, str] = Depends(current_us
         raise HTTPException(status_code=404, detail="job not found")
     if job.status in {"queued", "running"}:
         cancelled = await app.state.executor.cancel(job_id)
-        if cancelled or job.status == "queued":
+        if isinstance(app.state.executor, DurableDispatcher):
+            await session.refresh(job)
+        elif cancelled or job.status == "queued":
             await set_job_status(session, job_id, "cancelled")
             await app.state.executor.release_reservation(job_id)
             job.status = "cancelled"
     return {"job_id": job_id, "status": job.status}
+
+
+class DecisionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    outcome: Literal["no_issue", "needs_clarification", "policy_violation"]
+    rationale: str | None = Field(default=None, max_length=10000)
+
+    @model_validator(mode="after")
+    def validate_rationale(self) -> "DecisionInput":
+        if self.outcome == "policy_violation" and not (self.rationale or "").strip():
+            raise ValueError("rationale is required for policy_violation")
+        return self
+
+
+async def _accessible_report(session: AsyncSession, report_id: int,
+                             identity: tuple[str, str]) -> AnalysisReportRecord:
+    report = await session.get(AnalysisReportRecord, report_id)
+    job = await session.get(AnalysisJob, report.job_id) if report else None
+    if job is None or not await _can_access_submission(session, job.submission_id, *identity):
+        raise HTTPException(status_code=404, detail="report not found")
+    return report
+
+
+def _decision_payload(decision: TeacherDecisionRecord) -> dict[str, Any]:
+    return {"decision_id": decision.decision_id, "report_id": decision.report_id,
+            "teacher_id": decision.teacher_id, "outcome": decision.outcome,
+            "rationale": decision.rationale, "created_at": decision.created_at.isoformat()}
+
+
+@app.post("/reports/{report_id}/decisions", status_code=201)
+async def create_decision(report_id: int, body: DecisionInput,
+                          identity: tuple[str, str] = Depends(current_user),
+                          session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    await _accessible_report(session, report_id, identity)
+    if identity[1] != "teacher":
+        raise HTTPException(status_code=404, detail="report not found")
+    decision = TeacherDecisionRecord(decision_id=str(uuid.uuid4()), report_id=report_id,
+        teacher_id=identity[0], outcome=body.outcome, rationale=body.rationale,
+        created_at=datetime.now(timezone.utc))
+    session.add(decision)
+    await session.commit()
+    return _decision_payload(decision)
+
+
+@app.get("/reports/{report_id}/decisions")
+async def list_decisions(report_id: int, identity: tuple[str, str] = Depends(current_user),
+                         session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    await _accessible_report(session, report_id, identity)
+    rows = await session.scalars(select(TeacherDecisionRecord).where(
+        TeacherDecisionRecord.report_id == report_id).order_by(
+        TeacherDecisionRecord.created_at, TeacherDecisionRecord.decision_id))
+    return {"report_id": report_id, "decisions": [_decision_payload(item) for item in rows]}
+
+
+@app.get("/summary")
+async def summary(identity: tuple[str, str] = Depends(current_user),
+                  session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    if identity[1] != "teacher":
+        raise HTTPException(status_code=404, detail="not found")
+    assignments = _teacher_assignments().get(identity[0], set())
+    statuses = await session.execute(select(AnalysisJob.status, func.count()).join(
+        SubmissionRecord, AnalysisJob.submission_id == SubmissionRecord.submission_id).where(
+        SubmissionRecord.assignment_id.in_(assignments)).group_by(AnalysisJob.status))
+    attempts = await session.execute(select(func.count(AnalysisAttemptRecord.attempt_id),
+        func.coalesce(func.sum(AnalysisAttemptRecord.duration_ms), 0)).join(
+        AnalysisJob, AnalysisAttemptRecord.job_id == AnalysisJob.job_id).join(
+        SubmissionRecord, AnalysisJob.submission_id == SubmissionRecord.submission_id).where(
+        SubmissionRecord.assignment_id.in_(assignments)))
+    count, total_duration = attempts.one()
+    retry_rows = await session.scalars(select(AnalysisJob.attempt_no).join(
+        SubmissionRecord, AnalysisJob.submission_id == SubmissionRecord.submission_id).where(
+        SubmissionRecord.assignment_id.in_(assignments)))
+    return {"jobs_by_status": dict(statuses.all()), "attempts": count,
+            "duration_ms": total_duration, "retries": sum(max(0, n - 1) for n in retry_rows)}
